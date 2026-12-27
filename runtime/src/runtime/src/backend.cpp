@@ -124,6 +124,13 @@ void sched_erase(ggml_backend_t b) {
     std::lock_guard<std::mutex> lk(g_sched_mu);
     g_sched.erase(b);
 }
+std::unordered_map<ggml_cgraph *, SchedEntry *> g_kept_owner; // gf de KeptGraph -> su scheduler propio
+SchedEntry * kept_owner_find(ggml_cgraph * gf) {
+    if (!gf) return nullptr;
+    std::lock_guard<std::mutex> lk(g_sched_mu);
+    auto it = g_kept_owner.find(gf);
+    return it == g_kept_owner.end() ? nullptr : it->second;
+}
 thread_local SchedEntry * tl_entry = nullptr; // puesto por KeptGraph::begin, leido en end()
 
 const char * graph_label(struct ggml_cgraph * gf) {
@@ -241,7 +248,18 @@ void sched_ensure_alloc(SchedEntry & e, ggml_cgraph * gf) {
         fp = 1469598103934665603ull;
         auto mix = [&](uint64_t v) { fp ^= v; fp *= 1099511628211ull; };
         mix((uint64_t) nn_gf);
-        for (int i = 0; i < nn_gf; ++i) { ggml_tensor * t = ggml_graph_node(gf, i); if (t) { mix((uint64_t) ggml_nelements(t)); mix((uint64_t) t->ne[0]); mix((uint64_t) t->ne[1]); } }
+        for (int i = 0; i < nn_gf; ++i) {
+            ggml_tensor * t = ggml_graph_node(gf, i);
+            if (!t) continue;
+            mix((uint64_t) ggml_nelements(t)); mix((uint64_t) t->ne[0]); mix((uint64_t) t->ne[1]);
+            // Las hojas (inputs/KV) cuelgan de los src: sus dims cambian con la
+            // voz (warm 254 vs 270) aunque nodos y conteos coincidan; sin
+            // hashearlas, un reuso de asignacion servia buffers cortos.
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                ggml_tensor * src = t->src[j];
+                if (src) { mix((uint64_t) ggml_nelements(src)); mix((uint64_t) src->ne[0]); mix((uint64_t) src->ne[1]); }
+            }
+        }
     }
     if (gf && e.alloc_gf == gf && fp && e.alloc_fp == fp) return; // mismo grafo y mismas formas: reutilizar asignacion
     if (!gf || nn_gf < 0 || nn_gf > 200000)
@@ -427,6 +445,17 @@ void KeptGraph::release() {
     static const bool dbg_rel = [] { const char * e6 = std::getenv("NEUTTS_DEBUG_ALLOC"); return e6 && e6[0] == '1'; }();
     if (dbg_rel) std::fprintf(stderr, "[krelease] this=%p gf=%p meta=%p\n", (void *)this, (void *)gf_, (void *)meta_.get());
     if (gf_) {
+        SchedEntry * own = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(g_sched_mu);
+            auto it = g_kept_owner.find(gf_);
+            if (it != g_kept_owner.end()) { own = it->second; g_kept_owner.erase(it); }
+        }
+        if (own) { // liberar el scheduler propio antes que el contexto del grafo
+            std::lock_guard<std::recursive_mutex> lk(own->exec_mu);
+            if (own->sched) ggml_backend_sched_free(own->sched);
+            delete own;
+        }
         // El scheduler ya NO tiene asignado este grafo: sin esto, un grafo
         // nuevo alojado en la misma direccion (reuse tras free, tipico al
         // alternar voces) pasaba el chequeo alloc_gf==gf y se computaba
@@ -457,16 +486,34 @@ ggml_context * KeptGraph::begin(Compute & c, size_t max_nodes) {
     gf_ = ggml_new_graph_custom(ctx_, max_nodes, false);
     galloc_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(c.backend()));
     if (!galloc_) throw std::runtime_error("ggml: can't create the graph allocator");
+    // Scheduler propio para este grafo persistente: el reserve_n del scheduler
+    // compartido libera buffers que otros KeptGraph (la otra voz) aun referencian.
+    if (SchedEntry * shared = sched_find(c.backend())) {
+        ggml_backend_t backs[2] = {shared->cuda, shared->cpu};
+        if (ggml_backend_sched_t ns = ggml_backend_sched_new(backs, nullptr, 2, 32768, false, true)) {
+            auto * own = new SchedEntry();
+            own->sched = ns;
+            own->cuda = shared->cuda;
+            own->cpu = shared->cpu;
+            own->cpu_tp = shared->cpu_tp;
+            std::lock_guard<std::mutex> lk(g_sched_mu);
+            g_kept_owner[gf_] = own;
+        }
+    }
     tl_entry = sched_find(c.backend()); // para end() (sin Compute)
     return ctx_;
 }
 
 void KeptGraph::end() {
+    SchedEntry * own = kept_owner_find(gf_);
     std::unique_lock<std::recursive_mutex> lk;
-    if (tl_entry) lk = std::unique_lock<std::recursive_mutex>(tl_entry->exec_mu);
+    if (own) lk = std::unique_lock<std::recursive_mutex>(own->exec_mu);
+    else if (tl_entry) lk = std::unique_lock<std::recursive_mutex>(tl_entry->exec_mu);
     static const bool dbg_ke = [] { const char * e5 = std::getenv("NEUTTS_DEBUG_ALLOC"); return e5 && e5[0] == '1'; }();
     if (dbg_ke) std::fprintf(stderr, "[kend] this=%p gf=%p\n", (void *)this, (void *)gf_);
-    if (tl_entry && !is_cpu_only_graph(gf_)) {
+    if (own && !is_cpu_only_graph(gf_)) {
+        sched_ensure_alloc(*own, gf_); // scheduler propio: ningun otro grafo comparte sus buffers
+    } else if (!own && tl_entry && !is_cpu_only_graph(gf_)) {
         sched_ensure_alloc(*tl_entry, gf_); // reset+alloc solo si es otro grafo el asignado
     } else if (!ggml_gallocr_alloc_graph(galloc_, gf_)) {
         throw std::runtime_error("ggml: can't allocate the graph");
@@ -499,7 +546,9 @@ ggml_context * Compute::graph_ctx(size_t max_nodes) {
 }
 
 void Compute::alloc(ggml_cgraph * gf) {
-    if (SchedEntry * e = sched_find(backend_)) {
+    SchedEntry * e = kept_owner_find(gf);
+    if (!e) e = sched_find(backend_);
+    if (e) {
         std::lock_guard<std::recursive_mutex> lk(e->exec_mu);
         if (!is_cpu_only_graph(gf)) {
             sched_ensure_alloc(*e, gf);
@@ -510,7 +559,9 @@ void Compute::alloc(ggml_cgraph * gf) {
 }
 
 void Compute::run(ggml_cgraph * gf, int threads) {
-    if (SchedEntry * ent = sched_find(backend_)) {
+    SchedEntry * ent = kept_owner_find(gf);
+    if (!ent) ent = sched_find(backend_);
+    if (ent) {
         std::unique_lock<std::recursive_mutex> lk(ent->exec_mu);
         if (is_cpu_only_graph(gf)) { // etapa acustica del decoder: CPU pura (sin PCIe)
             const int all = threads_, n = threads > 0 ? std::min(threads, all) : all;
