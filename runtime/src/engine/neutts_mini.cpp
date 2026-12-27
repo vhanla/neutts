@@ -416,8 +416,14 @@ private:
     }
 
     void decode(neurun::Compute & c, minitts::Decoder::State & st, const float * x, int a, int b, bool last_alone,
-                long skip = 0) const {
+                long skip = 0) {
         const int n = b - a;
+        if (b > mf_) { // la generacion supero el max_frames estimado del prompt: crecer, nunca desbordar
+            auto grown = std::make_unique<float[]>((size_t) b * spf_);
+            std::copy(audio_.get(), audio_.get() + sent_, grown.get());
+            audio_ = std::move(grown);
+            mf_ = b;
+        }
         std::vector<float> y((size_t) n * 512), in((size_t) n * 512);
         gen_.output_y(x, n, y.data());
         dec_.latent_in(c, y.data(), n, nullptr, in.data());
@@ -505,7 +511,7 @@ private:
     mtts_audio_fn fn_;
     void * user_;
     const clk::time_point t0_;
-    const int X_, spf_, sr_, mf_, first_, chunk_;
+    const int X_, spf_, sr_; int mf_; const int first_, chunk_;
     const bool overlap_;
     const int after_;
     const mtts_voice & voice_;
