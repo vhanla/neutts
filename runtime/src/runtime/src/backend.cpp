@@ -93,6 +93,7 @@ int usable_cpus() {
 struct SchedEntry {
     ggml_backend_sched_t sched = nullptr;
     ggml_backend_t cuda = nullptr;
+    ggml_backend_t cpu = nullptr; // backend CPU (clave del mapa): para recrear el scheduler
     ggml_threadpool_t cpu_tp = nullptr;
     ggml_cgraph * alloc_gf = nullptr; // grafo asignado ahora mismo en el scheduler
     uint64_t alloc_fp = 0;            // huella del grafo al asignar (nodos/leafs/dims): gf puede mutar entre ensures
@@ -113,6 +114,7 @@ void sched_insert(ggml_backend_t b, ggml_backend_sched_t sched, ggml_backend_t c
     (void)inserted;
     it->second.sched = sched;
     it->second.cuda = cuda;
+    it->second.cpu = b;
     it->second.cpu_tp = tp;
     it->second.alloc_gf = nullptr;
     it->second.alloc_fp = 0;
@@ -134,6 +136,8 @@ const char * graph_label(struct ggml_cgraph * gf) {
 // mdec.tf / mdec.tf.calls (transformer con MUL_MAT densos) van al scheduler hibrido.
 bool tf_cpu_forced() { static const bool v = [] { const char * e = std::getenv("NEUTTS_TF_CPU"); return e && e[0] == '1'; }(); return v; }
 bool is_cpu_only_graph(struct ggml_cgraph * gf) {
+    static const bool sched_off = [] { const char * e = std::getenv("NEUTTS_SCHED_OFF"); return e && e[0] == '1'; }();
+    if (sched_off) return true; // experimento: todo por backend CPU directo, sin scheduler hibrido
     const char * name = graph_label(gf);
     if (std::strncmp(name, "prof:mdec.", 10) != 0) return false;
     return tf_cpu_forced() || std::strncmp(name, "prof:mdec.tf", 12) != 0; // NEUTTS_TF_CPU=1: A/B
@@ -191,6 +195,21 @@ void prof_print() {
 // Asigna gf en el scheduler si no es el asignado. Nunca dos sched_alloc_graph
 // seguidos sin reset (assert !sched->is_alloc). Si gf ya es el asignado, los
 // ggml_backend_tensor_set previos de minitts siguen siendo validos.
+void sched_recreate(SchedEntry & e) {
+    // El reset de ggml conserva caches de splits/copias indexadas por punteros
+    // de tensor ya liberados: al alternar voces (formas distintas, direcciones
+    // recicladas) esas entradas quedan obsoletas y el scheduler escribe en
+    // buffers equivocados -> corrupcion de heap en host. Recrear el scheduler
+    // entero al cambiar la huella del grafo lo evita por construccion.
+    ggml_backend_t backs[2] = {e.cuda, e.cpu};
+    ggml_backend_sched_t ns = ggml_backend_sched_new(backs, nullptr, 2, 32768, false, true);
+    if (!ns) throw std::runtime_error("ggml: can't recreate backend scheduler");
+    ggml_backend_sched_free(e.sched);
+    e.sched = ns;
+    e.alloc_gf = nullptr;
+    e.alloc_fp = 0;
+    e.reserved = false;
+}
 void sched_ensure_alloc(SchedEntry & e, ggml_cgraph * gf) {
     std::lock_guard<std::recursive_mutex> lk(e.exec_mu);
     // OJO fase 7: ggml_backend_sched_reserve CORROMPE la numerica en este motor
@@ -229,7 +248,9 @@ void sched_ensure_alloc(SchedEntry & e, ggml_cgraph * gf) {
         throw std::runtime_error("neuttscpp: grafo colgante/corrupto en sched_ensure_alloc (n=" +
                                  std::to_string(nn_gf) + ")");
     if (dbg_alloc) std::fprintf(stderr, "[alloc] reset+alloc %s (antes: %s)\n", graph_label(gf), e.alloc_gf ? graph_label(e.alloc_gf) : "-");
-    ggml_backend_sched_reset(e.sched); // clear the allocation of the previous graph
+    static const bool recreate = [] { const char * e2 = std::getenv("NEUTTS_SCHED_RECREATE"); return e2 && e2[0] == '1'; }();
+    if (recreate) sched_recreate(e); // experimento: scheduler nuevo, sin caches heredadas
+    else ggml_backend_sched_reset(e.sched); // clear the allocation of the previous graph
     if (!ggml_backend_sched_alloc_graph(e.sched, gf))
         throw std::runtime_error("ggml: can't allocate the graph (sched)");
     e.alloc_gf = gf;
