@@ -41,6 +41,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <sched.h>
+#include <cstdio>
+
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#include <sys/sysctl.h>
+#endif
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -350,6 +356,33 @@ const CpuBackend & cpu_backend() {
 
 // En Linux el original devuelve 0 (sysctl es de Apple); se replica el efecto.
 int performance_cores() { return 0; }
+
+#if defined(__linux__) && !defined(__ANDROID__)
+int usable_cpus() {
+    cpu_set_t set;
+    int n = (int) std::thread::hardware_concurrency();
+    if (sched_getaffinity(0, sizeof set, &set) == 0 && CPU_COUNT(&set) > 0) n = CPU_COUNT(&set);
+    const int quota = cpu_quota();
+    return quota > 0 ? std::min(n, quota) : n;
+}
+#endif
+
+int cpu_quota(const char * cgroup) {
+    const auto read = [&](const char * name, const char * format, long long * a, long long * b) {
+        std::FILE * f = std::fopen((std::string(cgroup) + "/" + name).c_str(), "r");
+        if (!f) return 0;
+        const int n = std::fscanf(f, format, a, b);
+        std::fclose(f);
+        return n;
+    };
+    long long quota = 0, period = 0, unused = 0;
+
+    if (read("cpu.max", "%lld %lld", &quota, &period) != 2 &&
+        (read("cpu/cpu.cfs_quota_us", "%lld", &quota, &unused) != 1 ||
+         read("cpu/cpu.cfs_period_us", "%lld", &period, &unused) != 1))
+        return 0;
+    return quota > 0 && period > 0 ? (int) std::min((quota + period - 1) / period, 1LL << 20) : 0;
+}
 
 int default_threads() {
     const int n = usable_cpus();
